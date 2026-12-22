@@ -7,7 +7,8 @@ import (
 func PrepareSecuritySchemes() {
 	securityschemas := Doc.Components.SecuritySchemes
 	var scopes map[string]string
-	for authname, setting := range securityschemas {
+	for _, authname := range SortedKeys(securityschemas) {
+		setting := securityschemas[authname]
 		log.Info("Preparing Security Scheme: ", authname)
 		sc := *setting.Value
 		schemetype := LowerCaseFirst(setting.Value.Type)

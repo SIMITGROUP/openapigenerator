@@ -2,7 +2,9 @@ package helper
 
 import (
 	"fmt"
+	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/getkin/kin-openapi/openapi3"
 	log "github.com/sirupsen/logrus"
@@ -97,6 +99,84 @@ func GetRequestHandle(methodtype string, path string, op *openapi3.Operation) Mo
 	}
 }
 
+// SortedKeys returns the keys of m in order. The order of a map is random, and
+// the same document shall always generate the same code.
+func SortedKeys[T any](m map[string]T) []string {
+	keys := make([]string, 0, len(m))
+	for key := range m {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// isUsable reports if a handle can be generated for the content: its schema is a
+// $ref, or an array of $ref.
+func isUsable(mediatype *openapi3.MediaType) bool {
+	if mediatype == nil || mediatype.Schema == nil {
+		return false
+	}
+	schema := mediatype.Schema
+	if schema.Ref != "" {
+		return true
+	}
+	return schema.Value.Type == "array" && schema.Value.Items != nil && schema.Value.Items.Ref != ""
+}
+
+// selectStatusCode returns the lowest http status which starts with firstdigit.
+// A status with a usable schema is preferred, because the handle needs one.
+func selectStatusCode(responses openapi3.Responses, firstdigit string) (string, bool) {
+	selected := ""
+	for _, code := range SortedKeys(responses) {
+		if _, err := strconv.Atoi(code); err != nil || !strings.HasPrefix(code, firstdigit) {
+			continue
+		}
+		content := responses[code].Value.Content
+		if isUsable(content[selectContentType(content)]) {
+			return code, true
+		}
+		if selected == "" {
+			selected = code
+		}
+	}
+	return selected, selected != ""
+}
+
+// selectContentType returns application/json if it has a usable schema,
+// otherwise the first content type by name which has one.
+func selectContentType(content openapi3.Content) string {
+	if isUsable(content["application/json"]) {
+		return "application/json"
+	}
+	contenttypes := SortedKeys(content)
+	for _, contenttype := range contenttypes {
+		if isUsable(content[contenttype]) {
+			return contenttype
+		}
+	}
+	if len(contenttypes) > 0 {
+		return contenttypes[0]
+	}
+	return ""
+}
+
+func getHeaders(responseheaders openapi3.Headers) []Model_Header {
+	headers := []Model_Header{}
+	for _, headername := range SortedKeys(responseheaders) {
+		headersetting := responseheaders[headername]
+		header := Model_Header{
+			Name:        headername,
+			Description: headersetting.Value.Description,
+		}
+		if headersetting.Value.Schema != nil {
+			header.Type = headersetting.Value.Schema.Value.Type
+			header.Example = headersetting.Value.Schema.Value.Example
+		}
+		headers = append(headers, header)
+	}
+	return headers
+}
+
 func GetHandleSchema(methodtype string, path string, op *openapi3.Operation, paras map[string]Model_Parameter, requestbody Model_RequestBody) Model_RequestHandle {
 
 	//default value
@@ -108,59 +188,39 @@ func GetHandleSchema(methodtype string, path string, op *openapi3.Operation, par
 	headers := []Model_Header{}
 	selectedcontenttype := "application/json"
 
-	success_done := false
 	//failed return
 	errhttpstatus := 400
 	errresponsetype := ""
 	errresponseschema := Model_SchemaSetting{}
 	errheaders := []Model_Header{}
 	errcontenttype := "application/json"
-	error_done := false
-	for httpstatuscode, statusconfig := range op.Responses {
-		log.Info("        status : ", httpstatuscode)
-		statusnumber, _ := strconv.Atoi(httpstatuscode)
 
-		//prepare success schema
-		singledigitcode := Left(httpstatuscode, 1)
-		if singledigitcode == "2" && success_done == false {
-			success_done = true
-			httpstatus = statusnumber
-			for headername, headersetting := range statusconfig.Value.Headers {
-				header := Model_Header{
-					Name:        headername,
-					Description: headersetting.Value.Description,
-					Type:        headersetting.Value.Schema.Value.Type,
-					Example:     headersetting.Value.Schema.Value.Example,
-				}
-				headers = append(headers, header)
-			}
-			for contenttype, _ := range statusconfig.Value.Content {
-				log.Info("            content type : ", contenttype)
-				selectedcontenttype = contenttype
-				break
-			}
-
-			responseschema, responsetype = GetSchemaInfoFromStatusCode(op, httpstatus, selectedcontenttype)
-
-		} else if singledigitcode == "4" && error_done == false {
-			error_done = true
-			errhttpstatus = statusnumber
-			for headername, headersetting := range statusconfig.Value.Headers {
-				header := Model_Header{
-					Name:        headername,
-					Description: headersetting.Value.Description,
-					Type:        headersetting.Value.Schema.Value.Type,
-					Example:     headersetting.Value.Schema.Value.Example,
-				}
-				errheaders = append(errheaders, header)
-			}
-			for contenttype, _ := range statusconfig.Value.Content {
-				log.Info("            content type : ", contenttype)
-				errcontenttype = contenttype
-				break
-			}
-			errresponseschema, errresponsetype = GetSchemaInfoFromStatusCode(op, errhttpstatus, errcontenttype)
+	//prepare success schema
+	successcode, success_done := selectStatusCode(op.Responses, "2")
+	if success_done {
+		log.Info("        status : ", successcode)
+		statusconfig := op.Responses[successcode]
+		httpstatus, _ = strconv.Atoi(successcode)
+		headers = getHeaders(statusconfig.Value.Headers)
+		if contenttype := selectContentType(statusconfig.Value.Content); contenttype != "" {
+			log.Info("            content type : ", contenttype)
+			selectedcontenttype = contenttype
 		}
+		responseschema, responsetype = GetSchemaInfoFromStatusCode(op, httpstatus, selectedcontenttype)
+	}
+
+	//prepare failed schema
+	errorcode, error_done := selectStatusCode(op.Responses, "4")
+	if error_done {
+		log.Info("        status : ", errorcode)
+		statusconfig := op.Responses[errorcode]
+		errhttpstatus, _ = strconv.Atoi(errorcode)
+		errheaders = getHeaders(statusconfig.Value.Headers)
+		if contenttype := selectContentType(statusconfig.Value.Content); contenttype != "" {
+			log.Info("            content type : ", contenttype)
+			errcontenttype = contenttype
+		}
+		errresponseschema, errresponsetype = GetSchemaInfoFromStatusCode(op, errhttpstatus, errcontenttype)
 	}
 
 	if selectedcontenttype == "" {
@@ -212,7 +272,11 @@ func GetHandleSchema(methodtype string, path string, op *openapi3.Operation, par
 func GetSchemaInfoFromStatusCode(op *openapi3.Operation, statuscode int, contenttype string) (Model_SchemaSetting, string) {
 	var schema Model_SchemaSetting
 	responsetype := "object"
-	contentSchema := op.Responses.Get(statuscode).Value.Content.Get(contenttype).Schema
+	content := op.Responses.Get(statuscode).Value.Content.Get(contenttype)
+	if content == nil || content.Schema == nil {
+		log.Fatal("        undefined response schema for http status ", statuscode)
+	}
+	contentSchema := content.Schema
 	if contentSchema.Ref != "" {
 		log.Info("        response schema name: ", contentSchema.Ref)
 		schemaname := GetTypeNameFromRef(contentSchema.Ref)
@@ -299,15 +363,14 @@ func GetRequestBodySetting(methodtype string, path string, op *openapi3.Operatio
 		if content.Content == nil {
 			log.Fatal("        request body undefine content")
 		}
-		defaultcontenttype := ""
 		for contenttype, contentsetting := range content.Content {
 			log.Debug("          prepare: ", contenttype)
 			contentref := contentsetting.Schema.Ref
 			if contentref == "" {
 				log.Fatal("        undefined response schema $ref")
 			}
-			defaultcontenttype = contenttype
 		}
+		defaultcontenttype := selectContentType(content.Content)
 		//&& content.Get("application/json").Schema.Ref != ""
 		ref := content.Content.Get(defaultcontenttype).Schema.Ref
 		if ref == "" {

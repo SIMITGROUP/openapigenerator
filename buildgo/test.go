@@ -80,7 +80,8 @@ func WriteTest() {
 				}
 
 				examplesstr := "`{\n"
-				for f, fsetting := range schemaobj.FieldList {
+				for _, f := range helper.SortedKeys(schemaobj.FieldList) {
+					fsetting := schemaobj.FieldList[f]
 					tmp := fmt.Sprintf("		\"%s\": %s,\n", f, fsetting.Example)
 					tmp = strings.Replace(tmp, "map[string]interface {}", "", -1)
 					examplesstr = examplesstr + tmp
